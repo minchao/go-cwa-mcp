@@ -1,0 +1,34 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.minchao/go-cwa-mcp",
+  "title": "Taiwan CWA Weather MCP Server",
+  "description": "Model Context Protocol server for Taiwan Central Weather Administration (CWA) Open Data API, built on minchao/go-cwa.",
+  "repository": {
+    "url": "https://github.com/minchao/go-cwa-mcp",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/minchao/go-cwa-mcp:0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "CWA_API_KEY",
+          "description": "Taiwan CWA Open Data API authorization key (https://opendata.cwa.gov.tw/)",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "CWA_MCP_TOOLSETS",
+          "description": "Enabled toolsets: default, all, or comma-separated domain names",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

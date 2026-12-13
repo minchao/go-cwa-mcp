@@ -1,0 +1,9 @@
+/bin/
+/dist/
+/cwa-mcp
+*.test
+*.out
+coverage.txt
+.DS_Store
+.idea/
+.env
