@@ -25,6 +25,10 @@ const (
 	DefaultLogLevel        = "info"
 	DefaultShutdownTimeout = 10 * time.Second
 
+	// ClientTimeoutLimit is the approximate tool-call deadline enforced by common MCP
+	// clients such as Claude Desktop (~60s, non-configurable) and some Cursor setups.
+	ClientTimeoutLimit = 60 * time.Second
+
 	LogFormatText = "text"
 	LogFormatJSON = "json"
 )
@@ -83,54 +87,72 @@ type Config struct {
 	ShutdownTimeout time.Duration
 }
 
+// ToolTimeout returns the overall time budget for a single MCP tool call (1.5x the
+// per-request upstream timeout).
+func (c *Config) ToolTimeout() time.Duration {
+	return c.Timeout + c.Timeout/2
+}
+
+// TimeoutWarning returns a startup warning if the configured timeout allows a tool call
+// to reach or exceed ClientTimeoutLimit (~60s), or an empty string otherwise.
+func (c *Config) TimeoutWarning() string {
+	total := c.ToolTimeout()
+	if total >= ClientTimeoutLimit {
+		return fmt.Sprintf(
+			"CWA_MCP_TIMEOUT=%s allows up to %s per tool call (1.5x), which may exceed MCP client timeouts (~%s in Claude Desktop and some Cursor setups); consider keeping --timeout below 40s",
+			c.Timeout, total, ClientTimeoutLimit,
+		)
+	}
+	return ""
+}
+
 // Load parses configuration from environment variables and CLI flags.
 // CLI flags override environment variables; secrets (CWA_API_KEY, CWA_MCP_AUTH_TOKEN)
 // are read strictly from environment variables.
+// When -h or --help is passed, usage is written to os.Stderr and flag.ErrHelp is returned.
 func Load(args []string, getenv func(string) string) (*Config, error) {
+	return LoadWithUsage(args, getenv, os.Stderr)
+}
+
+// LoadWithUsage behaves like Load, writing flag usage to usageOut when -h or --help is requested.
+func LoadWithUsage(args []string, getenv func(string) string, usageOut io.Writer) (*Config, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
 
+	var envErr error
+	recordEnvErr := func(err error) {
+		if envErr == nil && err != nil {
+			envErr = err
+		}
+	}
+
 	strictAuth, err := envBool(getenv, "CWA_MCP_STRICT_AUTH", false)
-	if err != nil {
-		return nil, err
-	}
+	recordEnvErr(err)
 	allowUnauth, err := envBool(getenv, "CWA_MCP_ALLOW_UNAUTHENTICATED", false)
-	if err != nil {
-		return nil, err
-	}
+	recordEnvErr(err)
 	timeout, err := envDuration(getenv, "CWA_MCP_TIMEOUT", DefaultTimeout)
-	if err != nil {
-		return nil, err
-	}
+	recordEnvErr(err)
 	cacheEnabled, err := envBool(getenv, "CWA_MCP_CACHE", true)
-	if err != nil {
-		return nil, err
-	}
+	recordEnvErr(err)
 	cacheMaxBytesStr := envString(getenv, "CWA_MCP_CACHE_MAX_BYTES", "")
 	cacheMaxBytes := int64(DefaultCacheMaxBytes)
 	if cacheMaxBytesStr != "" {
-		cacheMaxBytes, err = ParseByteSize(cacheMaxBytesStr)
-		if err != nil {
-			return nil, fmt.Errorf("invalid CWA_MCP_CACHE_MAX_BYTES %q: %w", cacheMaxBytesStr, err)
+		parsed, parseErr := ParseByteSize(cacheMaxBytesStr)
+		if parseErr != nil {
+			recordEnvErr(fmt.Errorf("invalid CWA_MCP_CACHE_MAX_BYTES %q: %w", cacheMaxBytesStr, parseErr))
+		} else {
+			cacheMaxBytes = parsed
 		}
 	}
 	maxConcurrency, err := envInt(getenv, "CWA_MCP_MAX_CONCURRENCY", DefaultMaxConcurrency)
-	if err != nil {
-		return nil, err
-	}
+	recordEnvErr(err)
 	disableLocalhostProtection, err := envBool(getenv, "CWA_MCP_DISABLE_LOCALHOST_PROTECTION", false)
-	if err != nil {
-		return nil, err
-	}
+	recordEnvErr(err)
 	shutdownDelay, err := envDuration(getenv, "CWA_MCP_SHUTDOWN_DELAY", 0)
-	if err != nil {
-		return nil, err
-	}
+	recordEnvErr(err)
 	shutdownTimeout, err := envDuration(getenv, "CWA_MCP_SHUTDOWN_TIMEOUT", DefaultShutdownTimeout)
-	if err != nil {
-		return nil, err
-	}
+	recordEnvErr(err)
 
 	cfg := &Config{
 		APIKey:               strings.TrimSpace(getenv("CWA_API_KEY")),
@@ -157,13 +179,14 @@ func Load(args []string, getenv func(string) string) (*Config, error) {
 
 	fs := flag.NewFlagSet("cwa-mcp", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
 
 	fs.BoolVar(&cfg.StrictAuth, "strict-auth", cfg.StrictAuth, "Exit immediately if CWA_API_KEY is not set")
 	fs.StringVar(&cfg.Transport, "transport", cfg.Transport, "MCP transport: stdio or http")
 	fs.StringVar(&cfg.Addr, "addr", cfg.Addr, "HTTP listen address when transport=http")
 	fs.BoolVar(&cfg.AllowUnauthenticated, "allow-unauthenticated", cfg.AllowUnauthenticated, "Allow HTTP mode to listen on non-loopback address without CWA_MCP_AUTH_TOKEN")
 	fs.StringVar(&toolsetsSpec, "toolsets", toolsetsSpec, "Enabled toolsets: default, all, or comma-separated names")
-	fs.DurationVar(&cfg.Timeout, "timeout", cfg.Timeout, "Timeout for upstream CWA API HTTP requests")
+	fs.DurationVar(&cfg.Timeout, "timeout", cfg.Timeout, "Timeout for each upstream CWA API HTTP request")
 	fs.BoolVar(&cfg.CacheEnabled, "cache", cfg.CacheEnabled, "Enable bounded in-memory TTL cache")
 	fs.StringVar(&cacheMaxBytesFlag, "cache-max-bytes", cacheMaxBytesFlag, "Maximum memory budget for the in-memory LRU cache (e.g. 64MiB, 32MB, 67108864)")
 	fs.IntVar(&cfg.MaxConcurrency, "max-concurrency", cfg.MaxConcurrency, "Maximum concurrent outbound requests to the CWA API")
@@ -174,7 +197,17 @@ func Load(args []string, getenv func(string) string) (*Config, error) {
 	fs.DurationVar(&cfg.ShutdownTimeout, "shutdown-timeout", cfg.ShutdownTimeout, "HTTP mode: maximum time to wait for in-flight requests during shutdown")
 
 	if err := fs.Parse(args); err != nil {
-		return nil, err
+		if errors.Is(err, flag.ErrHelp) {
+			if usageOut != nil {
+				writeUsage(usageOut, fs)
+			}
+			return nil, flag.ErrHelp
+		}
+		return nil, fmt.Errorf("%w (run with --help for usage)", err)
+	}
+
+	if envErr != nil {
+		return nil, envErr
 	}
 
 	if strings.TrimSpace(cacheMaxBytesFlag) != "" {
@@ -241,6 +274,21 @@ func Load(args []string, getenv func(string) string) (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+func writeUsage(w io.Writer, fs *flag.FlagSet) {
+	_, _ = fmt.Fprintln(w, "Usage: cwa-mcp [flags]")
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, "Taiwan Central Weather Administration (CWA) Open Data MCP server.")
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, "Flags (override corresponding CWA_MCP_* environment variables):")
+	fs.SetOutput(w)
+	fs.PrintDefaults()
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, "Environment-only variables:")
+	_, _ = fmt.Fprintln(w, "  CWA_API_KEY         CWA Open Data authorization key (https://opendata.cwa.gov.tw/)")
+	_, _ = fmt.Fprintln(w, "  CWA_MCP_AUTH_TOKEN  Bearer token required for /mcp in HTTP mode")
+	_, _ = fmt.Fprintln(w, "  CWA_BASE_URL        Optional override for CWA API base URL")
 }
 
 func isLoopbackAddr(addr string) (bool, error) {

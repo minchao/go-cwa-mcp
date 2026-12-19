@@ -227,5 +227,3 @@ make vet
 make lint
 make build
 ```
-
-See [docs/plan.md](docs/plan.md) for the full architecture and design specification.

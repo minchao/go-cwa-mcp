@@ -5,11 +5,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	cwa "github.com/minchao/go-cwa"
 )
 
 // TaipeiLocation is the fixed UTC+8 timezone for Taiwan (no daylight saving time),
 // avoiding tzdata lookup failures in minimal/distroless containers or Windows.
-var TaipeiLocation = time.FixedZone("Asia/Taipei", 8*60*60)
+var TaipeiLocation = cwa.Taipei
 
 const defaultMaxOutputBytes = 32 * 1024 // 32 KiB unified output budget
 

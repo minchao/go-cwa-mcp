@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -98,5 +100,15 @@ func TestServeHTTPNoDelayShutsDownPromptly(t *testing.T) {
 	}
 	if !draining.Load() {
 		t.Error("draining flag not set on shutdown")
+	}
+}
+
+func TestRunHelpExitsCleanly(t *testing.T) {
+	var buf bytes.Buffer
+	if err := run([]string{"--help"}, &buf); err != nil {
+		t.Fatalf("run(--help) returned error: %v", err)
+	}
+	if !strings.Contains(buf.String(), "Usage: cwa-mcp") {
+		t.Errorf("expected usage output, got: %s", buf.String())
 	}
 }

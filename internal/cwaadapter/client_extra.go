@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	cwa "github.com/minchao/go-cwa"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -60,7 +61,7 @@ func (c *Client) GetTideForecast(ctx context.Context, params TideForecastParams)
 	resp, err := cachedFetch(ctx, c, cacheKey(cwa.Tide1MonthID, opts), ttlForecast, func(ctx context.Context) (*cwa.TideForecast1MonthResponse, error) {
 		res, _, err := c.cwa.TideForecasts.Get1MonthTide(ctx, opts)
 		if err != nil {
-			return nil, fmt.Errorf("fetch tide forecast (%s): %w", cwa.Tide1MonthID, err)
+			return nil, c.wrapFetchError("fetch tide forecast", cwa.Tide1MonthID, err)
 		}
 		if err := checkSuccess(cwa.Tide1MonthID, res.Success); err != nil {
 			return nil, err
@@ -174,7 +175,7 @@ func (c *Client) GetMarineObservations(ctx context.Context, params MarineObserva
 	resp, err := cachedFetch(ctx, c, cacheKey(dataID, opts), ttlObs, func(ctx context.Context) (*cwa.MarineObsResponse, error) {
 		res, _, err := fetch(ctx, opts)
 		if err != nil {
-			return nil, fmt.Errorf("fetch marine observations (%s): %w", dataID, err)
+			return nil, c.wrapFetchError("fetch marine observations", dataID, err)
 		}
 		if err := checkSuccess(dataID, res.Success); err != nil {
 			return nil, err
@@ -254,29 +255,41 @@ func (c *Client) GetUVIndex(ctx context.Context, params UVIndexParams) (UVIndexO
 		return UVIndexOutput{}, err
 	}
 
-	resp, err := cachedFetch(ctx, c, cwa.StationObsUVIndexID+":full", ttlObs, func(ctx context.Context) (*cwa.UVIndexResponse, error) {
-		res, _, err := c.cwa.StationObs.GetUVIndex(ctx, nil)
-		if err != nil {
-			return nil, fmt.Errorf("fetch UV index (%s): %w", cwa.StationObsUVIndexID, err)
-		}
-		if err := checkSuccess(cwa.StationObsUVIndexID, res.Success); err != nil {
-			return nil, err
-		}
-		return res, nil
+	// Fetch UV index (O-A0005-001) and active manned station metadata (C-B0074-001) in parallel,
+	// falling back to C-B0074-002 (unmanned) when any UV station ID is still missing.
+	var (
+		resp      *cwa.UVIndexResponse
+		manned    []WeatherStationSummary
+		mannedErr error
+	)
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		var err error
+		resp, err = cachedFetch(gctx, c, cwa.StationObsUVIndexID+":full", ttlObs, func(ctx context.Context) (*cwa.UVIndexResponse, error) {
+			res, _, err := c.cwa.StationObs.GetUVIndex(ctx, nil)
+			if err != nil {
+				return nil, c.wrapFetchError("fetch UV index", cwa.StationObsUVIndexID, err)
+			}
+			if err := checkSuccess(cwa.StationObsUVIndexID, res.Success); err != nil {
+				return nil, err
+			}
+			return res, nil
+		})
+		return err
 	})
-	if err != nil {
+	g.Go(func() error {
+		manned, mannedErr = c.GetActiveMannedStations(gctx)
+		if mannedErr != nil && county != "" {
+			return fmt.Errorf("cannot filter UV index by county %q: failed to load manned station metadata (%s): %w", county, cwa.ClimateMannedStationsID, mannedErr)
+		}
+		return nil
+	})
+	if err := g.Wait(); err != nil {
 		return UVIndexOutput{}, err
 	}
 
-	// Enrich station IDs with human-readable names and counties from cached C-B0074-001 (manned),
-	// falling back to C-B0074-002 (unmanned) when any UV station ID is missing.
-	stationLookup := make(map[string]WeatherStationSummary)
-	manned, mannedErr := c.GetActiveMannedStations(ctx)
-	if mannedErr != nil {
-		if county != "" {
-			return UVIndexOutput{}, fmt.Errorf("cannot filter UV index by county %q: failed to load manned station metadata (%s): %w", county, cwa.ClimateMannedStationsID, mannedErr)
-		}
-	} else {
+	stationLookup := make(map[string]WeatherStationSummary, len(manned))
+	if mannedErr == nil {
 		for _, st := range manned {
 			stationLookup[st.StationID] = st
 		}
@@ -382,7 +395,7 @@ func (c *Client) GetOzone(ctx context.Context, params OzoneParams) (OzoneOutput,
 	resp, err := cachedFetch(ctx, c, cacheKey(cwa.StationObsOzoneID, opts), ttlObs, func(ctx context.Context) (*cwa.OzoneResponse, error) {
 		res, _, err := c.cwa.StationObs.GetOzone(ctx, opts)
 		if err != nil {
-			return nil, fmt.Errorf("fetch ozone (%s): %w", cwa.StationObsOzoneID, err)
+			return nil, c.wrapFetchError("fetch ozone", cwa.StationObsOzoneID, err)
 		}
 		if err := checkSuccess(cwa.StationObsOzoneID, res.Success); err != nil {
 			return nil, err
@@ -463,7 +476,7 @@ func (c *Client) GetHealthWeather(ctx context.Context, params HealthWeatherParam
 		fetch = func(ctx context.Context) (*cwa.HealthForecastResponse, error) {
 			res, _, err := c.cwa.Health.GetColdInjury5Day(ctx, opts)
 			if err != nil {
-				return nil, fmt.Errorf("fetch health weather (%s): %w", dataID, err)
+				return nil, c.wrapFetchError("fetch health weather", dataID, err)
 			}
 			return res, checkSuccess(dataID, res.Success)
 		}
@@ -480,7 +493,7 @@ func (c *Client) GetHealthWeather(ctx context.Context, params HealthWeatherParam
 		fetch = func(ctx context.Context) (*cwa.HealthForecastResponse, error) {
 			res, _, err := c.cwa.Health.GetTempDiff5Day(ctx, opts)
 			if err != nil {
-				return nil, fmt.Errorf("fetch health weather (%s): %w", dataID, err)
+				return nil, c.wrapFetchError("fetch health weather", dataID, err)
 			}
 			return res, checkSuccess(dataID, res.Success)
 		}
@@ -497,7 +510,7 @@ func (c *Client) GetHealthWeather(ctx context.Context, params HealthWeatherParam
 		fetch = func(ctx context.Context) (*cwa.HealthForecastResponse, error) {
 			res, _, err := c.cwa.Health.GetColdInjury72Hour(ctx, opts)
 			if err != nil {
-				return nil, fmt.Errorf("fetch health weather (%s): %w", dataID, err)
+				return nil, c.wrapFetchError("fetch health weather", dataID, err)
 			}
 			return res, checkSuccess(dataID, res.Success)
 		}
@@ -514,7 +527,7 @@ func (c *Client) GetHealthWeather(ctx context.Context, params HealthWeatherParam
 		fetch = func(ctx context.Context) (*cwa.HealthForecastResponse, error) {
 			res, _, err := c.cwa.Health.GetTempDiff72Hour(ctx, opts)
 			if err != nil {
-				return nil, fmt.Errorf("fetch health weather (%s): %w", dataID, err)
+				return nil, c.wrapFetchError("fetch health weather", dataID, err)
 			}
 			return res, checkSuccess(dataID, res.Success)
 		}
@@ -531,7 +544,7 @@ func (c *Client) GetHealthWeather(ctx context.Context, params HealthWeatherParam
 		fetch = func(ctx context.Context) (*cwa.HealthForecastResponse, error) {
 			res, _, err := c.cwa.Health.GetHeatInjury5Day(ctx, opts)
 			if err != nil {
-				return nil, fmt.Errorf("fetch health weather (%s): %w", dataID, err)
+				return nil, c.wrapFetchError("fetch health weather", dataID, err)
 			}
 			return res, checkSuccess(dataID, res.Success)
 		}
@@ -649,7 +662,7 @@ func (c *Client) GetAstronomyTimes(ctx context.Context, params AstronomyTimesPar
 		resp, err := cachedFetch(ctx, c, cacheKey(cwa.SunriseSunsetID, opts), ttlAstronomy, func(ctx context.Context) (*cwa.SunriseSunsetResponse, error) {
 			res, _, err := c.cwa.Astronomy.GetSunriseSunset(ctx, opts)
 			if err != nil {
-				return nil, fmt.Errorf("fetch sunrise/sunset (%s): %w", cwa.SunriseSunsetID, err)
+				return nil, c.wrapFetchError("fetch sunrise/sunset", cwa.SunriseSunsetID, err)
 			}
 			return res, checkSuccess(cwa.SunriseSunsetID, res.Success)
 		})
@@ -694,7 +707,7 @@ func (c *Client) GetAstronomyTimes(ctx context.Context, params AstronomyTimesPar
 		resp, err := cachedFetch(ctx, c, cacheKey(cwa.MoonriseMoonsetID, opts), ttlAstronomy, func(ctx context.Context) (*cwa.MoonriseMoonsetResponse, error) {
 			res, _, err := c.cwa.Astronomy.GetMoonriseMoonset(ctx, opts)
 			if err != nil {
-				return nil, fmt.Errorf("fetch moonrise/moonset (%s): %w", cwa.MoonriseMoonsetID, err)
+				return nil, c.wrapFetchError("fetch moonrise/moonset", cwa.MoonriseMoonsetID, err)
 			}
 			return res, checkSuccess(cwa.MoonriseMoonsetID, res.Success)
 		})
@@ -776,7 +789,7 @@ func (c *Client) GetClimateObs(ctx context.Context, params ClimateObsParams) (Cl
 		resp, err := cachedFetch(ctx, c, cacheKey(cwa.Climate30DayObsID, opts), ttlObs, func(ctx context.Context) (*cwa.Climate30DayObsResponse, error) {
 			res, _, err := c.cwa.Climate.Get30DayObs(ctx, opts)
 			if err != nil {
-				return nil, fmt.Errorf("fetch 30d climate obs (%s): %w", cwa.Climate30DayObsID, err)
+				return nil, c.wrapFetchError("fetch 30d climate obs", cwa.Climate30DayObsID, err)
 			}
 			return res, checkSuccess(cwa.Climate30DayObsID, res.Success)
 		})
@@ -822,7 +835,7 @@ func (c *Client) GetClimateObs(ctx context.Context, params ClimateObsParams) (Cl
 		resp, err := cachedFetch(ctx, c, cacheKey(cwa.ClimateDailyRainfallID, opts), ttlObs, func(ctx context.Context) (*cwa.ClimateDailyRainfallResponse, error) {
 			res, _, err := c.cwa.Climate.GetDailyRainfall(ctx, opts)
 			if err != nil {
-				return nil, fmt.Errorf("fetch climate daily rainfall (%s): %w", cwa.ClimateDailyRainfallID, err)
+				return nil, c.wrapFetchError("fetch climate daily rainfall", cwa.ClimateDailyRainfallID, err)
 			}
 			return res, checkSuccess(cwa.ClimateDailyRainfallID, res.Success)
 		})
@@ -890,7 +903,7 @@ func (c *Client) GetClimateMonthlyAverage(ctx context.Context, params ClimateMon
 	resp, err := cachedFetch(ctx, c, cacheKey(cwa.ClimateMonthlyAvgID, opts), ttlClimate, func(ctx context.Context) (*cwa.ClimateMonthlyAvgResponse, error) {
 		res, _, err := c.cwa.Climate.GetMonthlyAverage(ctx, opts)
 		if err != nil {
-			return nil, fmt.Errorf("fetch climate monthly average (%s): %w", cwa.ClimateMonthlyAvgID, err)
+			return nil, c.wrapFetchError("fetch climate monthly average", cwa.ClimateMonthlyAvgID, err)
 		}
 		return res, checkSuccess(cwa.ClimateMonthlyAvgID, res.Success)
 	})
@@ -965,7 +978,7 @@ func (c *Client) QueryDatastore(ctx context.Context, params DatastoreQueryParams
 	defer cancel()
 
 	if err := c.acquireSlot(fetchCtx); err != nil {
-		return DatastoreQueryOutput{}, err
+		return DatastoreQueryOutput{}, translateContextError(err)
 	}
 	defer c.releaseSlot()
 
@@ -974,7 +987,7 @@ func (c *Client) QueryDatastore(ctx context.Context, params DatastoreQueryParams
 		if errors.Is(err, errDatastoreResponseTooLarge) {
 			return DatastoreQueryOutput{}, fmt.Errorf("CWA datastore %s response exceeded max_bytes (%d bytes); narrow the query using params (e.g. limit, locationName, timeFrom/timeTo) or increase max_bytes up to %d", dataID, maxBytes, maxDatastoreMaxBytes)
 		}
-		return DatastoreQueryOutput{}, fmt.Errorf("query datastore (%s): %w", dataID, err)
+		return DatastoreQueryOutput{}, c.wrapFetchError("query datastore", dataID, err)
 	}
 
 	raw := lb.buf.Bytes()

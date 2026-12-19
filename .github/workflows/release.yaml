@@ -17,9 +17,10 @@ jobs:
         with:
           fetch-depth: 0
 
+      # Keep the Go version aligned with Dockerfile and .github/workflows/ci.yaml.
       - uses: actions/setup-go@v7.1.0
         with:
-          go-version: "1.26"
+          go-version: "1.27.5"
 
       - uses: goreleaser/goreleaser-action@v7.3.0
         with:

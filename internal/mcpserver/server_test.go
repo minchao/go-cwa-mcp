@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -384,5 +385,69 @@ func TestStreamableHTTPHandlerSecurityAndStateless(t *testing.T) {
 	handler.ServeHTTP(recCORS, reqCORS)
 	if recCORS.Code != http.StatusForbidden {
 		t.Fatalf("cross-origin status = %d, want 403", recCORS.Code)
+	}
+}
+
+func TestToolCallTimeoutCap(t *testing.T) {
+	// Simulate a multi-hop cwa_get_uv_index call where hop 1 (UV + manned stations) takes 100ms
+	// and hop 2 (unmanned fallback) would take 500ms. With per-request timeout=400ms and an
+	// overall ToolTimeout cap of 180ms, the total call timeout must fire before hop 2's
+	// per-request timeout expires.
+	mockHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/rest/datastore/O-A0005-001":
+			time.Sleep(100 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"success":"true","records":{"weatherElement":{"Date":"2026-12-20","location":[{"StationID":"UNMATCHED","UVIndex":"5"}]}}}`))
+		case "/api/v1/rest/datastore/C-B0074-001":
+			time.Sleep(100 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"success":"true","records":{"data":{"stationStatus":{"station":[]}}}}`))
+		case "/api/v1/rest/datastore/C-B0074-002":
+			select {
+			case <-time.After(500 * time.Millisecond):
+				_, _ = w.Write([]byte(`{"success":"true","records":{"data":{"stationStatus":{"station":[]}}}}`))
+			case <-r.Context().Done():
+				return
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	adapter, err := cwaadapter.NewClient(cwaadapter.Options{
+		APIKey:     "test-key",
+		BaseURL:    "https://cwa.test/",
+		HTTPClient: &http.Client{Transport: handlerRoundTripper{handler: mockHandler}},
+		Timeout:    400 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	allTS, _ := config.ParseToolsets("all")
+	cs := connectInMemory(t, New(adapter, Options{
+		Version:     "test",
+		Toolsets:    allTS,
+		ToolTimeout: 180 * time.Millisecond,
+	}))
+
+	start := time.Now()
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "cwa_get_uv_index",
+		Arguments: map[string]any{"county": "臺北市"},
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("CallTool returned protocol error: %v", err)
+	}
+	if !res.IsError {
+		t.Fatalf("expected tool timeout error, got success: %+v", res.Content)
+	}
+	if elapsed >= 400*time.Millisecond {
+		t.Errorf("tool call took %v, expected to be capped near 180ms (well under per-request 400ms)", elapsed)
+	}
+	text := res.Content[0].(*mcp.TextContent).Text
+	if !strings.Contains(text, "timed out") {
+		t.Errorf("expected timeout message, got: %s", text)
 	}
 }

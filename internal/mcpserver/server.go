@@ -1,7 +1,9 @@
 package mcpserver
 
 import (
+	"context"
 	"log/slog"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -11,9 +13,10 @@ import (
 
 // Options configures the MCP Server instance.
 type Options struct {
-	Version  string
-	Toolsets map[string]bool
-	Logger   *slog.Logger
+	Version     string
+	Toolsets    map[string]bool
+	Logger      *slog.Logger
+	ToolTimeout time.Duration
 }
 
 // New creates a configured MCP server backed by the given CWA adapter.
@@ -39,6 +42,14 @@ func New(adapter *cwaadapter.Client, opts Options) *mcp.Server {
 		Name:    "go-cwa-mcp",
 		Version: version,
 	}, serverOpts)
+
+	toolTimeout := opts.ToolTimeout
+	if toolTimeout <= 0 && adapter != nil {
+		toolTimeout = adapter.ToolTimeout()
+	}
+	if toolTimeout > 0 {
+		s.AddReceivingMiddleware(toolTimeoutMiddleware(toolTimeout))
+	}
 
 	if toolsets["forecast"] {
 		registerForecastTools(s, adapter)
@@ -90,5 +101,18 @@ func readOnlyAnnotations(title string) *mcp.ToolAnnotations {
 		ReadOnlyHint:   true,
 		IdempotentHint: true,
 		OpenWorldHint:  &openWorld,
+	}
+}
+
+func toolTimeoutMiddleware(timeout time.Duration) mcp.Middleware {
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method == "tools/call" || method == "resources/read" {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, timeout)
+				defer cancel()
+			}
+			return next(ctx, method, req)
+		}
 	}
 }

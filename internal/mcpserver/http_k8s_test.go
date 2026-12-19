@@ -63,3 +63,76 @@ func TestHTTPHandlerReadinessDraining(t *testing.T) {
 		t.Fatalf("/healthz while draining = %d, want 200 (liveness must not fail during shutdown)", got)
 	}
 }
+
+func TestHTTPHandlerBearerAuth(t *testing.T) {
+	adapter, _ := cwaadapter.NewClient(cwaadapter.Options{})
+	srv := New(adapter, Options{Version: "test"})
+	handler := NewHTTPHandler(srv, HTTPOptions{Version: "test", AuthToken: "s3cr3t-token"})
+
+	postMCP := func(authHeader string) *httptest.ResponseRecorder {
+		body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if authHeader != "" {
+			req.Header.Set("Authorization", authHeader)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	unauthorizedCases := []struct {
+		name   string
+		header string
+	}{
+		{name: "missing header", header: ""},
+		{name: "wrong token", header: "Bearer wrong-token"},
+		{name: "basic auth scheme", header: "Basic dXNlcjpwYXNz"},
+		{name: "lowercase bearer", header: "bearer s3cr3t-token"},
+		{name: "empty bearer token", header: "Bearer "},
+		{name: "missing space after Bearer", header: "Bearers3cr3t-token"},
+	}
+
+	for _, tc := range unauthorizedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := postMCP(tc.header)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", rec.Code)
+			}
+			if got := rec.Header().Get("WWW-Authenticate"); got != `Bearer realm="go-cwa-mcp"` {
+				t.Errorf("WWW-Authenticate = %q, want %q", got, `Bearer realm="go-cwa-mcp"`)
+			}
+		})
+	}
+
+	t.Run("valid bearer token", func(t *testing.T) {
+		rec := postMCP("Bearer s3cr3t-token")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("probes bypass bearer auth", func(t *testing.T) {
+		for _, path := range []string{"/healthz", "/readyz"} {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080"+path, nil))
+			if rec.Code != http.StatusOK {
+				t.Errorf("GET %s without auth status = %d, want 200", path, rec.Code)
+			}
+		}
+	})
+
+	t.Run("no auth token configured allows unauthenticated", func(t *testing.T) {
+		openHandler := NewHTTPHandler(srv, HTTPOptions{Version: "test"})
+		body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		rec := httptest.NewRecorder()
+		openHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body.String())
+		}
+	})
+}
