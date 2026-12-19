@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/google/jsonschema-go v0.4.3
-	github.com/minchao/go-cwa v0.1.0
+	github.com/minchao/go-cwa v0.2.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	golang.org/x/sync v0.25.0
 )

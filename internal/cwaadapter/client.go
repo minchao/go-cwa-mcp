@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"unicode"
 
 	cwa "github.com/minchao/go-cwa"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -44,6 +46,7 @@ type Options struct {
 	CacheMaxBytes  int64
 	MaxConcurrency int
 	MaxOutputBytes int
+	Logger         *slog.Logger
 }
 
 // Client wraps minchao/go-cwa with normalization, byte-bounded TTL caching, singleflight,
@@ -56,6 +59,7 @@ type Client struct {
 	cache          *ttlLRUCache
 	sem            chan struct{}
 	maxOutputBytes int
+	logger         *slog.Logger
 	now            func() time.Time
 	sf             singleflight.Group
 }
@@ -109,6 +113,7 @@ func NewClient(opts Options) (*Client, error) {
 		cache:          cache,
 		sem:            make(chan struct{}, maxConcurrency),
 		maxOutputBytes: maxOutputBytes,
+		logger:         opts.Logger,
 		now:            time.Now,
 	}, nil
 }
@@ -116,6 +121,12 @@ func NewClient(opts Options) (*Client, error) {
 // HasAPIKey reports whether a CWA authorization key is configured.
 func (c *Client) HasAPIKey() bool {
 	return c.apiKey != ""
+}
+
+// ToolTimeout returns the overall time budget for a single MCP tool call (1.5x the
+// per-request upstream timeout).
+func (c *Client) ToolTimeout() time.Duration {
+	return c.timeout + c.timeout/2
 }
 
 func (c *Client) requireAPIKey() error {
@@ -161,7 +172,7 @@ func cachedFetch[T any](ctx context.Context, c *Client, key string, ttl time.Dur
 	}
 
 	if err := ctx.Err(); err != nil {
-		return zero, err
+		return zero, translateContextError(err)
 	}
 
 	if c.cacheEnabled && c.cache != nil {
@@ -183,7 +194,7 @@ func cachedFetch[T any](ctx context.Context, c *Client, key string, ttl time.Dur
 		defer cancel()
 
 		if err := c.acquireSlot(fetchCtx); err != nil {
-			return zero, err
+			return zero, translateContextError(err)
 		}
 		defer c.releaseSlot()
 
@@ -199,13 +210,20 @@ func cachedFetch[T any](ctx context.Context, c *Client, key string, ttl time.Dur
 
 	select {
 	case <-ctx.Done():
-		return zero, ctx.Err()
+		return zero, translateContextError(ctx.Err())
 	case r := <-ch:
 		if r.Err != nil {
 			return zero, r.Err
 		}
 		return r.Val.(T), nil
 	}
+}
+
+func translateContextError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("CWA API request timed out; try narrowing your query or retrying (%w)", context.DeadlineExceeded)
+	}
+	return err
 }
 
 func cacheKey(prefix string, parts ...any) string {
@@ -249,7 +267,7 @@ func (c *Client) Get36HourForecast(ctx context.Context, params Forecast36hParams
 	resp, err := cachedFetch(ctx, c, key, ttlForecast, func(ctx context.Context) (*cwa.Forecast36HourWeather, error) {
 		res, _, err := c.cwa.Forecasts.Get36HourWeather(ctx, opts)
 		if err != nil {
-			return nil, fmt.Errorf("fetch 36h forecast (%s): %w", cwa.F36HW, err)
+			return nil, c.wrapFetchError("fetch 36h forecast", cwa.F36HW, err)
 		}
 		if err := checkSuccess(cwa.F36HW, res.Success); err != nil {
 			return nil, err
@@ -420,7 +438,7 @@ func (c *Client) GetTownshipForecast(ctx context.Context, params TownshipForecas
 			})
 		}
 		if err != nil {
-			return nil, fmt.Errorf("fetch township forecast (%s): %w", strings.Join(dataIDs, ","), err)
+			return nil, c.wrapFetchError("fetch township forecast", strings.Join(dataIDs, ","), err)
 		}
 		if err := checkSuccess(strings.Join(dataIDs, ","), res.Success); err != nil {
 			return nil, err
@@ -603,7 +621,7 @@ func (c *Client) GetStationWeather(ctx context.Context, params StationWeatherPar
 			res, _, err = c.cwa.StationObs.GetWeather(ctx, nil)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("fetch station weather (%s): %w", dataID, err)
+			return nil, c.wrapFetchError("fetch station weather", dataID, err)
 		}
 		if err := checkSuccess(dataID, res.Success); err != nil {
 			return nil, err
@@ -714,7 +732,7 @@ func (c *Client) GetStationRainfall(ctx context.Context, params StationRainfallP
 	allStations, err := cachedFetch(ctx, c, cwa.StationObsRainfallID+":full", ttlObs, func(ctx context.Context) ([]StationRainfallSummary, error) {
 		res, _, err := c.cwa.StationObs.GetRainfall(ctx, nil)
 		if err != nil {
-			return nil, fmt.Errorf("fetch station rainfall (%s): %w", cwa.StationObsRainfallID, err)
+			return nil, c.wrapFetchError("fetch station rainfall", cwa.StationObsRainfallID, err)
 		}
 		if err := checkSuccess(cwa.StationObsRainfallID, res.Success); err != nil {
 			return nil, err
@@ -865,19 +883,38 @@ func (c *Client) SearchStations(ctx context.Context, params SearchStationsParams
 	}
 
 	var all []WeatherStationSummary
-	if stType == "manned" || stType == "all" {
+	switch stType {
+	case "manned":
 		list, err := c.fetchStationsMetadata(ctx, true, params.IncludeRevoked)
 		if err != nil {
 			return SearchStationsOutput{}, err
 		}
-		all = append(all, list...)
-	}
-	if stType == "unmanned" || stType == "all" {
+		all = list
+	case "unmanned":
 		list, err := c.fetchStationsMetadata(ctx, false, params.IncludeRevoked)
 		if err != nil {
 			return SearchStationsOutput{}, err
 		}
-		all = append(all, list...)
+		all = list
+	case "all":
+		var mannedList, unmannedList []WeatherStationSummary
+		g, gctx := errgroup.WithContext(ctx)
+		g.Go(func() error {
+			var err error
+			mannedList, err = c.fetchStationsMetadata(gctx, true, params.IncludeRevoked)
+			return err
+		})
+		g.Go(func() error {
+			var err error
+			unmannedList, err = c.fetchStationsMetadata(gctx, false, params.IncludeRevoked)
+			return err
+		})
+		if err := g.Wait(); err != nil {
+			return SearchStationsOutput{}, err
+		}
+		all = make([]WeatherStationSummary, 0, len(mannedList)+len(unmannedList))
+		all = append(all, mannedList...)
+		all = append(all, unmannedList...)
 	}
 
 	query := strings.ToLower(NormalizePlaceName(params.Query))
@@ -966,7 +1003,7 @@ func (c *Client) fetchStationsMetadata(ctx context.Context, manned, includeRevok
 			res, _, err = c.cwa.Climate.GetUnmannedStations(ctx, opts)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("fetch %s stations (%s): %w", kind, dataID, err)
+			return nil, c.wrapFetchError("fetch "+kind+" stations", dataID, err)
 		}
 		if err := checkSuccess(dataID, res.Success); err != nil {
 			return nil, err
@@ -1017,17 +1054,44 @@ func (c *Client) GetWeatherWarnings(ctx context.Context, params WeatherWarningsP
 		LocationName: counties,
 		Phenomena:    phenomena,
 	}
-	countyResp, err := cachedFetch(ctx, c, cacheKey(cwa.WarningCountyID, countyOpts), ttlAlert, func(ctx context.Context) (*cwa.CountyWarningsResponse, error) {
-		res, _, err := c.cwa.Warnings.GetCountyWarnings(ctx, countyOpts)
-		if err != nil {
-			return nil, fmt.Errorf("fetch county warnings (%s): %w", cwa.WarningCountyID, err)
-		}
-		if err := checkSuccess(cwa.WarningCountyID, res.Success); err != nil {
-			return nil, err
-		}
-		return res, nil
+	var (
+		countyResp *cwa.CountyWarningsResponse
+		detailResp *cwa.WarningContentsResponse
+	)
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		var err error
+		countyResp, err = cachedFetch(gctx, c, cacheKey(cwa.WarningCountyID, countyOpts), ttlAlert, func(ctx context.Context) (*cwa.CountyWarningsResponse, error) {
+			res, _, err := c.cwa.Warnings.GetCountyWarnings(ctx, countyOpts)
+			if err != nil {
+				return nil, c.wrapFetchError("fetch county warnings", cwa.WarningCountyID, err)
+			}
+			if err := checkSuccess(cwa.WarningCountyID, res.Success); err != nil {
+				return nil, err
+			}
+			return res, nil
+		})
+		return err
 	})
-	if err != nil {
+	if includeDetails {
+		// Fetch full W-C0033-002 in parallel and filter in memory so regional zone names
+		// (e.g. 基隆北海岸, 恆春半島, 蘭嶼綠島) are matched accurately.
+		g.Go(func() error {
+			var err error
+			detailResp, err = cachedFetch(gctx, c, cwa.WarningContentID+":full", ttlAlert, func(ctx context.Context) (*cwa.WarningContentsResponse, error) {
+				res, _, err := c.cwa.Warnings.GetWarningContents(ctx, nil)
+				if err != nil {
+					return nil, c.wrapFetchError("fetch warning bulletins", cwa.WarningContentID, err)
+				}
+				if err := checkSuccess(cwa.WarningContentID, res.Success); err != nil {
+					return nil, err
+				}
+				return res, nil
+			})
+			return err
+		})
+	}
+	if err := g.Wait(); err != nil {
 		return WeatherWarningsOutput{}, err
 	}
 
@@ -1055,21 +1119,6 @@ func (c *Client) GetWeatherWarnings(ctx context.Context, params WeatherWarningsP
 	var bulletins []WarningBulletinSummary
 	if includeDetails {
 		datasetIDs = append(datasetIDs, cwa.WarningContentID)
-		// Fetch full W-C0033-002 and filter in memory so regional zone names
-		// (e.g. 基隆北海岸, 恆春半島, 蘭嶼綠島) are matched accurately.
-		detailResp, err := cachedFetch(ctx, c, cwa.WarningContentID+":full", ttlAlert, func(ctx context.Context) (*cwa.WarningContentsResponse, error) {
-			res, _, err := c.cwa.Warnings.GetWarningContents(ctx, nil)
-			if err != nil {
-				return nil, fmt.Errorf("fetch warning bulletins (%s): %w", cwa.WarningContentID, err)
-			}
-			if err := checkSuccess(cwa.WarningContentID, res.Success); err != nil {
-				return nil, err
-			}
-			return res, nil
-		})
-		if err != nil {
-			return WeatherWarningsOutput{}, err
-		}
 
 		for _, rec := range detailResp.Records.Record {
 			var recPhenomena []string
@@ -1199,7 +1248,7 @@ func (c *Client) GetWeatherAdvisories(ctx context.Context, params WeatherAdvisor
 	resp, err := cachedFetch(ctx, c, cacheKey(dataID, opts), ttlAlert, func(ctx context.Context) (*cwa.CAPWarningResponse, error) {
 		res, _, err := fetch(ctx, opts)
 		if err != nil {
-			return nil, fmt.Errorf("fetch %s advisories (%s): %w", advType, dataID, err)
+			return nil, c.wrapFetchError("fetch "+advType+" advisories", dataID, err)
 		}
 		if err := checkSuccess(dataID, res.Success); err != nil {
 			return nil, err
@@ -1300,17 +1349,45 @@ func (c *Client) GetTyphoonInfo(ctx context.Context, params TyphoonInfoParams) (
 		}
 	}
 
-	warnResp, err := cachedFetch(ctx, c, cacheKey(cwa.TyphoonWarningID, warnOpts), ttlAlert, func(ctx context.Context) (*cwa.TyphoonWarningResponse, error) {
-		res, _, err := c.cwa.Typhoons.GetTyphoonWarnings(ctx, warnOpts)
-		if err != nil {
-			return nil, fmt.Errorf("fetch typhoon warnings (%s): %w", cwa.TyphoonWarningID, err)
-		}
-		if err := checkSuccess(cwa.TyphoonWarningID, res.Success); err != nil {
-			return nil, err
-		}
-		return res, nil
+	var (
+		warnResp  *cwa.TyphoonWarningResponse
+		trackResp *cwa.TropicalCycloneTrackResponse
+	)
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		var err error
+		warnResp, err = cachedFetch(gctx, c, cacheKey(cwa.TyphoonWarningID, warnOpts), ttlAlert, func(ctx context.Context) (*cwa.TyphoonWarningResponse, error) {
+			res, _, err := c.cwa.Typhoons.GetTyphoonWarnings(ctx, warnOpts)
+			if err != nil {
+				return nil, c.wrapFetchError("fetch typhoon warnings", cwa.TyphoonWarningID, err)
+			}
+			if err := checkSuccess(cwa.TyphoonWarningID, res.Success); err != nil {
+				return nil, err
+			}
+			return res, nil
+		})
+		return err
 	})
-	if err != nil {
+	if includeTracks {
+		trackOpts := &cwa.TropicalCycloneTrackOptions{
+			Dataset: datasets,
+		}
+		g.Go(func() error {
+			var err error
+			trackResp, err = cachedFetch(gctx, c, cacheKey(cwa.TropicalCycloneTrackID, trackOpts), ttlAlert, func(ctx context.Context) (*cwa.TropicalCycloneTrackResponse, error) {
+				res, _, err := c.cwa.Typhoons.GetTropicalCycloneTracks(ctx, trackOpts)
+				if err != nil {
+					return nil, c.wrapFetchError("fetch tropical cyclone tracks", cwa.TropicalCycloneTrackID, err)
+				}
+				if err := checkSuccess(cwa.TropicalCycloneTrackID, res.Success); err != nil {
+					return nil, err
+				}
+				return res, nil
+			})
+			return err
+		})
+	}
+	if err := g.Wait(); err != nil {
 		return TyphoonInfoOutput{}, err
 	}
 
@@ -1350,22 +1427,6 @@ func (c *Client) GetTyphoonInfo(ctx context.Context, params TyphoonInfoParams) (
 	var tracks []TyphoonTrackSummary
 	if includeTracks {
 		datasetIDs = append(datasetIDs, cwa.TropicalCycloneTrackID)
-		trackOpts := &cwa.TropicalCycloneTrackOptions{
-			Dataset: datasets,
-		}
-		trackResp, err := cachedFetch(ctx, c, cacheKey(cwa.TropicalCycloneTrackID, trackOpts), ttlAlert, func(ctx context.Context) (*cwa.TropicalCycloneTrackResponse, error) {
-			res, _, err := c.cwa.Typhoons.GetTropicalCycloneTracks(ctx, trackOpts)
-			if err != nil {
-				return nil, fmt.Errorf("fetch tropical cyclone tracks (%s): %w", cwa.TropicalCycloneTrackID, err)
-			}
-			if err := checkSuccess(cwa.TropicalCycloneTrackID, res.Success); err != nil {
-				return nil, err
-			}
-			return res, nil
-		})
-		if err != nil {
-			return TyphoonInfoOutput{}, err
-		}
 
 		for _, tc := range trackResp.Records.TropicalCyclones.TropicalCyclone {
 			if len(names) > 0 && !slices.ContainsFunc(names, func(target string) bool {
@@ -1488,7 +1549,7 @@ func (c *Client) GetEarthquakes(ctx context.Context, params EarthquakesParams) (
 	resp, err := cachedFetch(ctx, c, cacheKey(dataID, opts), ttlAlert, func(ctx context.Context) (*cwa.EarthquakeResponse, error) {
 		res, _, err := fetch(ctx, opts)
 		if err != nil {
-			return nil, fmt.Errorf("fetch earthquakes (%s): %w", dataID, err)
+			return nil, c.wrapFetchError("fetch earthquakes", dataID, err)
 		}
 		if err := checkSuccess(dataID, res.Success); err != nil {
 			return nil, err
@@ -1584,7 +1645,7 @@ func (c *Client) GetTsunamiInfo(ctx context.Context, params TsunamiInfoParams) (
 	resp, err := cachedFetch(ctx, c, cacheKey(cwa.TsunamiID, opts), ttlAlert, func(ctx context.Context) (*cwa.TsunamiResponse, error) {
 		res, _, err := c.cwa.Earthquakes.GetTsunamis(ctx, opts)
 		if err != nil {
-			return nil, fmt.Errorf("fetch tsunami info (%s): %w", cwa.TsunamiID, err)
+			return nil, c.wrapFetchError("fetch tsunami info", cwa.TsunamiID, err)
 		}
 		if err := checkSuccess(cwa.TsunamiID, res.Success); err != nil {
 			return nil, err

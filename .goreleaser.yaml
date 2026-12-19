@@ -13,6 +13,8 @@ builds:
     binary: cwa-mcp
     env:
       - CGO_ENABLED=0
+    flags:
+      - -trimpath
     goos:
       - darwin
       - linux
@@ -39,3 +41,15 @@ changelog:
       - "^docs:"
       - "^test:"
       - "^chore:"
+
+release:
+  github:
+    owner: minchao
+    name: go-cwa-mcp
+  prerelease: auto
+  footer: |
+    ## Docker
+
+    ```bash
+    docker pull ghcr.io/minchao/go-cwa-mcp:{{ .Version }}
+    ```

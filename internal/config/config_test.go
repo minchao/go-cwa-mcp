@@ -1,7 +1,11 @@
 package config
 
 import (
+	"bytes"
+	"errors"
+	"flag"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 )
@@ -231,5 +235,89 @@ func TestParseToolsetsAll(t *testing.T) {
 	}
 	if len(ts) != len(AllToolsets) {
 		t.Errorf("len(ts) = %d, want %d", len(ts), len(AllToolsets))
+	}
+}
+
+func TestLoadHelp(t *testing.T) {
+	for _, flagArg := range []string{"--help", "-h"} {
+		t.Run(flagArg, func(t *testing.T) {
+			var buf bytes.Buffer
+			cfg, err := LoadWithUsage([]string{flagArg}, func(string) string { return "" }, &buf)
+			if !errors.Is(err, flag.ErrHelp) {
+				t.Fatalf("LoadWithUsage(%s) err = %v, want flag.ErrHelp", flagArg, err)
+			}
+			if cfg != nil {
+				t.Fatalf("LoadWithUsage(%s) cfg = %+v, want nil", flagArg, cfg)
+			}
+			out := buf.String()
+			for _, want := range []string{"Usage: cwa-mcp", "-transport", "-timeout", "CWA_API_KEY", "CWA_MCP_AUTH_TOKEN"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("help output missing %q:\n%s", want, out)
+				}
+			}
+		})
+	}
+
+	t.Run("help works despite invalid env var", func(t *testing.T) {
+		var buf bytes.Buffer
+		_, err := LoadWithUsage([]string{"--help"}, func(k string) string {
+			if k == "CWA_MCP_TIMEOUT" {
+				return "invalid"
+			}
+			return ""
+		}, &buf)
+		if !errors.Is(err, flag.ErrHelp) {
+			t.Fatalf("err = %v, want flag.ErrHelp", err)
+		}
+		if !strings.Contains(buf.String(), "Usage: cwa-mcp") {
+			t.Errorf("expected usage output despite invalid env, got:\n%s", buf.String())
+		}
+	})
+}
+
+func TestLoadUnknownFlagHintsHelp(t *testing.T) {
+	var buf bytes.Buffer
+	_, err := LoadWithUsage([]string{"--does-not-exist"}, func(string) string { return "" }, &buf)
+	if err == nil {
+		t.Fatal("expected error for unknown flag")
+	}
+	if !strings.Contains(err.Error(), "--help") {
+		t.Errorf("error %q should hint --help", err.Error())
+	}
+	if buf.Len() != 0 {
+		t.Errorf("unexpected usage output on flag error: %s", buf.String())
+	}
+}
+
+func TestTimeoutWarning(t *testing.T) {
+	cfgDefault, err := Load(nil, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+	if got := cfgDefault.ToolTimeout(); got != 22500*time.Millisecond {
+		t.Errorf("default ToolTimeout() = %v, want 22.5s", got)
+	}
+	if warn := cfgDefault.TimeoutWarning(); warn != "" {
+		t.Errorf("default TimeoutWarning() = %q, want empty", warn)
+	}
+
+	cfgSafe, err := Load([]string{"--timeout=30s"}, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("Load(30s) error: %v", err)
+	}
+	if warn := cfgSafe.TimeoutWarning(); warn != "" {
+		t.Errorf("30s TimeoutWarning() = %q, want empty (45s < 60s)", warn)
+	}
+
+	cfgHigh, err := Load([]string{"--timeout=40s"}, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("Load(40s) error: %v", err)
+	}
+	if got := cfgHigh.ToolTimeout(); got != 60*time.Second {
+		t.Errorf("40s ToolTimeout() = %v, want 60s", got)
+	}
+	warn := cfgHigh.TimeoutWarning()
+	if warn == "" || !strings.Contains(warn, "40s") || !strings.Contains(warn, "1m0s") {
+		t.Errorf("40s TimeoutWarning() = %q, want warning mentioning 40s and 1m0s", warn)
 	}
 }

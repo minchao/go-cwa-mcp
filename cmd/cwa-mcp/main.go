@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -23,15 +25,18 @@ import (
 var version = "dev"
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	if err := run(os.Args[1:], os.Stdout); err != nil {
 		fmt.Fprintf(os.Stderr, "cwa-mcp: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(args []string) error {
-	cfg, err := config.Load(args, os.Getenv)
+func run(args []string, usageOut io.Writer) error {
+	cfg, err := config.LoadWithUsage(args, os.Getenv, usageOut)
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 
@@ -41,6 +46,9 @@ func run(args []string) error {
 	if cfg.APIKey == "" {
 		logger.Warn("CWA_API_KEY is not set; MCP discovery works, but CWA API tool calls will fail until CWA_API_KEY is configured")
 	}
+	if warn := cfg.TimeoutWarning(); warn != "" {
+		logger.Warn(warn)
+	}
 
 	adapter, err := cwaadapter.NewClient(cwaadapter.Options{
 		APIKey:         cfg.APIKey,
@@ -49,15 +57,17 @@ func run(args []string) error {
 		CacheEnabled:   cfg.CacheEnabled,
 		CacheMaxBytes:  cfg.CacheMaxBytes,
 		MaxConcurrency: cfg.MaxConcurrency,
+		Logger:         logger,
 	})
 	if err != nil {
 		return err
 	}
 
 	server := mcpserver.New(adapter, mcpserver.Options{
-		Version:  version,
-		Toolsets: cfg.Toolsets,
-		Logger:   logger,
+		Version:     version,
+		Toolsets:    cfg.Toolsets,
+		Logger:      logger,
+		ToolTimeout: cfg.ToolTimeout(),
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
